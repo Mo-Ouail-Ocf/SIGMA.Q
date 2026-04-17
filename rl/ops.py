@@ -2,6 +2,24 @@ import torch
 import torch.nn.functional as F
 
 
+def compute_effective_rank(features: torch.Tensor) -> float:
+    centered = features.detach().to(dtype=torch.float64)
+    centered = centered - centered.mean(dim=0, keepdim=True)
+    if centered.shape[0] < 2:
+        return 1.0
+
+    cov = (centered.T @ centered) / centered.shape[0]
+    eigenvalues = torch.linalg.eigvalsh(cov).clamp_min(0.0)
+    total_variance = eigenvalues.sum()
+    if total_variance <= 1e-12:
+        return 1.0
+
+    probs = eigenvalues / total_variance
+    probs = probs.clamp_min(1e-10)
+    entropy = -(probs * torch.log(probs)).sum()
+    return float(torch.exp(entropy).item())
+
+
 class TwoHot:
     def __init__(self, device: torch.device, lower: float = -10, upper: float = 10, num_bins: int = 101):
         self.bins = torch.linspace(lower, upper, num_bins, device=device)

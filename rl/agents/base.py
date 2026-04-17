@@ -8,7 +8,14 @@ import torch.nn.functional as F
 
 from .. import models
 from ..common import enforce_dataclass_type, set_instance_vars
-from ..ops import TwoHot, masked_mse, maybe_augment_state, multi_step_reward, realign
+from ..ops import (
+    TwoHot,
+    compute_effective_rank,
+    masked_mse,
+    maybe_augment_state,
+    multi_step_reward,
+    realign,
+)
 from ..replay_buffer import ReplayBuffer
 
 
@@ -194,6 +201,12 @@ class BaseMRQAgent:
                 'train/dynamics_loss': 0.0,
                 'train/reward_loss': 0.0,
                 'train/done_loss': 0.0,
+                'repr/zs_rank': 0.0,
+                'repr/pred_zs_rank': 0.0,
+                'repr/zs_norm_mean': 0.0,
+                'repr/zs_norm_std': 0.0,
+                'repr/pred_zs_norm_mean': 0.0,
+                'repr/pred_zs_norm_std': 0.0,
             }
             for _ in range(self.target_update_freq):
                 state, action, next_state, reward, not_done = self.replay_buffer.sample(
@@ -287,11 +300,23 @@ class BaseMRQAgent:
         encoder_loss.backward()
         self.encoder_optimizer.step()
 
+        with torch.no_grad():
+            zs = self.encoder.zs(state[:, 0])
+            _, pred_zs_final, _ = self.encoder.model_all(zs, action[:, 0])
+            zs_norm = zs.norm(dim=-1)
+            pred_zs_norm = pred_zs_final.norm(dim=-1)
+
         return {
             'train/encoder_loss': float(encoder_loss.detach().item()),
             'train/dynamics_loss': float((dyn_loss_total / self.enc_horizon).item()),
             'train/reward_loss': float((reward_loss_total / self.enc_horizon).item()),
             'train/done_loss': float((done_loss_total / self.enc_horizon).item()),
+            'repr/zs_rank': compute_effective_rank(zs),
+            'repr/pred_zs_rank': compute_effective_rank(pred_zs_final),
+            'repr/zs_norm_mean': float(zs_norm.mean().item()),
+            'repr/zs_norm_std': float(zs_norm.std(unbiased=False).item()),
+            'repr/pred_zs_norm_mean': float(pred_zs_norm.mean().item()),
+            'repr/pred_zs_norm_std': float(pred_zs_norm.std(unbiased=False).item()),
         }
 
     def train_rl(

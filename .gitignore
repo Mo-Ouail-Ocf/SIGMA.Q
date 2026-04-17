@@ -19,3 +19,8 @@ outputs/
 
 .DS_Store
 Thumbs.db
+
+legacy/
+tensorboard/
+venv/
+

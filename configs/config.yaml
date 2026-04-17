@@ -21,7 +21,7 @@ logging:
   tensorboard:
     enabled: true
   wandb:
-    enabled: false
+    enabled: true
     mode: offline
     project: SIGMA.Q
     entity: null

@@ -1,7 +1,6 @@
 import dataclasses
 import os
 import pickle
-import tempfile
 import time
 
 import numpy as np
@@ -88,47 +87,24 @@ def create_tracker(cfg: DictConfig) -> ExperimentTracker:
     if cfg.logging.wandb.enabled:
         if wandb is None:
             raise ImportError('wandb logging is enabled but the wandb package is not installed.')
-        wandb_root = os.path.abspath(cfg.logging.wandb.dir)
-        wandb_temp_dir = os.path.join(wandb_root, 'tmp')
-        wandb_cache_dir = os.path.join(wandb_root, '.cache')
-        wandb_config_dir = os.path.join(wandb_root, '.config')
-        wandb_data_dir = os.path.join(wandb_root, '.data')
-        wandb_artifact_dir = os.path.join(wandb_root, 'artifacts')
+        wandb_dir = os.path.abspath(cfg.logging.wandb.dir)
+        os.makedirs(wandb_dir, exist_ok=True)
 
-        for path in (
-            wandb_root,
-            wandb_temp_dir,
-            wandb_cache_dir,
-            wandb_config_dir,
-            wandb_data_dir,
-            wandb_artifact_dir,
-        ):
-            os.makedirs(path, exist_ok=True)
-
-        os.environ['TMP'] = wandb_temp_dir
-        os.environ['TEMP'] = wandb_temp_dir
-        os.environ['TMPDIR'] = wandb_temp_dir
-        tempfile.tempdir = wandb_temp_dir
-        os.environ['WANDB_DIR'] = wandb_root
-        os.environ['WANDB_CACHE_DIR'] = wandb_cache_dir
-        os.environ['WANDB_CONFIG_DIR'] = wandb_config_dir
-        os.environ['WANDB_DATA_DIR'] = wandb_data_dir
-        os.environ['WANDB_ARTIFACT_DIR'] = wandb_artifact_dir
-        os.environ['WANDB_MODE'] = cfg.logging.wandb.mode
-        os.environ['WANDB_ERROR_REPORTING'] = 'false'
-        os.environ['WANDB_SENTRY_DSN'] = ''
-        os.environ['WANDB_DISABLE_GIT'] = 'true'
-        os.environ['WANDB_DISABLE_CODE'] = 'true'
         wandb_run = wandb.init(
             project=cfg.logging.wandb.project,
             entity=cfg.logging.wandb.entity,
             group=cfg.logging.wandb.group,
             name=cfg.logging.wandb.name,
             mode=cfg.logging.wandb.mode,
-            dir=cfg.logging.wandb.dir,
+            dir=wandb_dir,
             tags=list(cfg.logging.wandb.tags),
             config=OmegaConf.to_container(cfg, resolve=True),
             reinit='finish_previous',
+            settings=wandb.Settings(
+                disable_git=True,
+                disable_code=True,
+                symlink=False,
+            ),
         )
 
     return ExperimentTracker(writer, wandb_run)

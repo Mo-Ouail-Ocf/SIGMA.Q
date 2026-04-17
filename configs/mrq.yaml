@@ -3,7 +3,7 @@ defaults:
 
 env: Gym-HalfCheetah-v4
 seed: 0
-device: cpu
+device: cuda
 project_name: null
 
 experiment:
@@ -21,7 +21,7 @@ logging:
   tensorboard:
     enabled: true
   wandb:
-    enabled: false
+    enabled: true
     mode: offline
     project: SIGMA.Q
     entity: null

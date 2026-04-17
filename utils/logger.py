@@ -1,45 +1,8 @@
-import os
 import pprint
-import shutil
-import tempfile
-import uuid
 from collections.abc import Mapping
 from typing import Any
 
 from torch.utils.tensorboard import SummaryWriter
-
-class _SafeTemporaryDirectory:
-    # W&B creates short-lived temp directories for its local service.
-    # In sandboxed Windows runs, the stdlib TemporaryDirectory can create temp
-    # paths that child processes cannot write into, so we build directories
-    # ourselves under the configured temp root and ignore cleanup failures.
-    def __init__(self, suffix=None, prefix=None, dir=None, ignore_cleanup_errors=True):
-        self._ignore_cleanup_errors = ignore_cleanup_errors
-        root = os.path.abspath(dir or tempfile.gettempdir())
-        prefix = prefix or 'tmp'
-        suffix = suffix or ''
-
-        while True:
-            candidate = os.path.join(root, f'{prefix}{uuid.uuid4().hex}{suffix}')
-            if not os.path.exists(candidate):
-                os.makedirs(candidate, exist_ok=False)
-                self.name = candidate
-                break
-
-    def __enter__(self):
-        return self.name
-
-    def __exit__(self, exc_type, exc, tb):
-        self.cleanup()
-
-    def cleanup(self):
-        try:
-            shutil.rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
-        except PermissionError:
-            return None
-
-
-tempfile.TemporaryDirectory = _SafeTemporaryDirectory
 
 try:
     import wandb
