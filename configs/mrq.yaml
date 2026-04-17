@@ -1,0 +1,92 @@
+defaults:
+  - _self_
+
+env: Gym-HalfCheetah-v4
+seed: 0
+device: cpu
+project_name: null
+
+experiment:
+  total_timesteps: null
+  eval_freq: null
+  eval_eps: 10
+
+paths:
+  eval_folder: ./evals
+  log_folder: ./logs
+  save_folder: ./checkpoint
+  tensorboard_folder: ./tensorboard
+
+logging:
+  tensorboard:
+    enabled: true
+  wandb:
+    enabled: false
+    mode: offline
+    project: SIGMA.Q
+    entity: null
+    group: null
+    name: ${project_name}
+    tags: []
+    dir: ./wandb
+
+checkpoint:
+  save_experiment: false
+  save_freq: 100000
+  load_experiment: false
+  load_tag: last
+
+agent:
+  batch_size: 256
+  buffer_size: 1000000
+  discount: 0.99
+  target_update_freq: 250
+
+  buffer_size_before_training: 10000
+  exploration_noise: 0.2
+
+  target_policy_noise: 0.2
+  noise_clip: 0.3
+
+  dyn_weight: 1
+  reward_weight: 0.1
+  done_weight: 0.1
+
+  prioritized: true
+  alpha: 0.4
+  min_priority: 1
+  enc_horizon: 5
+  Q_horizon: 3
+
+  zs_dim: 512
+  zsa_dim: 512
+  za_dim: 256
+  enc_hdim: 512
+  enc_activ: elu
+  enc_lr: 0.0001
+  enc_wd: 0.0001
+  pixel_augs: true
+
+  value_hdim: 512
+  value_activ: elu
+  value_lr: 0.0003
+  value_wd: 0.0001
+  value_grad_clip: 20
+
+  policy_hdim: 512
+  policy_activ: relu
+  policy_lr: 0.0003
+  policy_wd: 0.0001
+  gumbel_tau: 10
+  pre_activ_weight: 0.00001
+
+  num_bins: 65
+  lower: -10
+  upper: 10
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false
