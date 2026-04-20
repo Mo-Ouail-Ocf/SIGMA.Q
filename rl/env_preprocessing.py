@@ -13,7 +13,7 @@ from typing import Dict
 import gymnasium as gym
 import numpy as np
 
-from .common import enforce_dataclass_type, set_instance_vars
+from utils import enforce_dataclass_type, set_instance_vars
 
 # Used by Atari
 # import ale_py

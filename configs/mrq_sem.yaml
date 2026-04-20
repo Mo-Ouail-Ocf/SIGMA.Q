@@ -1,0 +1,31 @@
+env: Gym-HalfCheetah-v4
+seed: 0
+device: cuda
+
+total_timesteps: null
+eval_freq: null
+eval_eps: 10
+
+project_name: null
+eval_folder: ./evals
+log_folder: ./logs
+save_folder: ./checkpoint
+
+save_experiment: false
+save_freq: 100000
+load_experiment: false
+
+agent:
+  sem_groups: 8
+
+tensorboard:
+  enabled: true
+  folder: ./runs
+
+tqdm:
+  enabled: true
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null

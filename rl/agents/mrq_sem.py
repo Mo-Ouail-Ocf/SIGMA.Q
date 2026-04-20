@@ -12,30 +12,113 @@ Simplicial Embeddings (Lavoie et al., 2023; Obando-Ceron et al., 2025)
 as implemented in MRS.Q (Chang et al., 2026).
 """
 
+import copy
 import dataclasses
+from collections.abc import Callable
+from functools import partial
+from typing import Dict
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .. import models
-from .base import BaseMRQAgent, BaseMRQHyperparameters
+from utils import enforce_dataclass_type, set_instance_vars
+
+from .. import buffer
 
 
 @dataclasses.dataclass
-class Hyperparameters(BaseMRQHyperparameters):
+class Hyperparameters:
+    batch_size: int = 256
+    buffer_size: int = 1e6
+    discount: float = 0.99
+    target_update_freq: int = 250
+
+    buffer_size_before_training: int = 10e3
+    exploration_noise: float = 0.2
+
+    target_policy_noise: float = 0.2
+    noise_clip: float = 0.3
+
     dyn_weight: float = 20
+    reward_weight: float = 0.1
+    done_weight: float = 0.1
+
+    prioritized: bool = True
+    alpha: float = 0.4
+    min_priority: float = 1
+    enc_horizon: int = 5
+    Q_horizon: int = 3
+
+    zs_dim: int = 512
+    zsa_dim: int = 512
+    za_dim: int = 256
+    enc_hdim: int = 512
+    enc_activ: str = "elu"
+    enc_lr: float = 1e-4
+    enc_wd: float = 1e-4
+    pixel_augs: bool = True
     sem_groups: int = 8
 
+    value_hdim: int = 512
+    value_activ: str = "elu"
+    value_lr: float = 3e-4
+    value_wd: float = 1e-4
+    value_grad_clip: float = 20
 
-def sem(x: torch.Tensor, groups: int = 8) -> torch.Tensor:
+    policy_hdim: int = 512
+    policy_activ: str = "relu"
+    policy_lr: float = 3e-4
+    policy_wd: float = 1e-4
+    gumbel_tau: float = 10
+    pre_activ_weight: float = 1e-5
+
+    num_bins: int = 65
+    lower: float = -10
+    upper: float = 10
+
+    def __post_init__(self):
+        enforce_dataclass_type(self)
+
+
+def weight_init(layer: torch.nn.modules):
+    if isinstance(layer, (nn.Linear, nn.Conv2d)):
+        gain = nn.init.calculate_gain("relu")
+        nn.init.xavier_uniform_(layer.weight.data, gain)
+        if hasattr(layer.bias, "data"):
+            layer.bias.data.fill_(0.0)
+
+
+def ln_activ(x: torch.Tensor, activ: Callable):
+    x = F.layer_norm(x, (x.shape[-1],))
+    return activ(x)
+
+
+def sem(x: torch.Tensor, groups: int = 8):
     shape = x.shape
     x = x.reshape(*shape[:-1], -1, groups)
     x = F.softmax(x, dim=-1)
     return x.reshape(*shape)
 
 
-class Encoder(models.Encoder):
+class BaseMLP(nn.Module):
+    def __init__(self, input_dim: int, output_dim: int, hdim: int, activ: str = "elu"):
+        super().__init__()
+        self.l1 = nn.Linear(input_dim, hdim)
+        self.l2 = nn.Linear(hdim, hdim)
+        self.l3 = nn.Linear(hdim, output_dim)
+
+        self.activ = getattr(F, activ)
+        self.apply(weight_init)
+
+    def forward(self, x: torch.Tensor):
+        y = ln_activ(self.l1(x), self.activ)
+        y = ln_activ(self.l2(y), self.activ)
+        return self.l3(y)
+
+
+class Encoder(nn.Module):
     def __init__(
         self,
         state_dim: int,
@@ -46,34 +129,144 @@ class Encoder(models.Encoder):
         za_dim: int = 256,
         zsa_dim: int = 512,
         hdim: int = 512,
-        activ: str = 'elu',
+        activ: str = "elu",
         sem_groups: int = 8,
     ):
-        if zs_dim % sem_groups != 0:
-            raise ValueError(f'zs_dim ({zs_dim}) must be divisible by sem_groups ({sem_groups}).')
-
-        super().__init__(state_dim, action_dim, pixel_obs, num_bins, zs_dim, za_dim, zsa_dim, hdim, activ)
-        self.sem_groups = sem_groups
-        self.ln_pred_zs = nn.LayerNorm(zs_dim)
-
-        if not pixel_obs:
+        super().__init__()
+        if pixel_obs:
+            self.zs = self.cnn_zs
+            self.zs_cnn1 = nn.Conv2d(state_dim, 32, 3, stride=2)
+            self.zs_cnn2 = nn.Conv2d(32, 32, 3, stride=2)
+            self.zs_cnn3 = nn.Conv2d(32, 32, 3, stride=2)
+            self.zs_cnn4 = nn.Conv2d(32, 32, 3, stride=1)
+            self.zs_lin = nn.Linear(1568, zs_dim)
+        else:
+            self.zs = self.mlp_zs
+            self.zs_mlp = BaseMLP(state_dim, zs_dim, hdim, activ)
             self.ln_zs = nn.LayerNorm(zs_dim)
 
+        self.za = nn.Linear(action_dim, za_dim)
+        self.zsa = BaseMLP(zs_dim + za_dim, zsa_dim, hdim, activ)
+        self.model = nn.Linear(zsa_dim, num_bins + zs_dim + 1)
+
+        self.zs_dim = zs_dim
+        self.sem_groups = sem_groups
+        self.activ = getattr(F, activ)
+        self.ln_zsa = nn.LayerNorm(zs_dim)
+
+        self.apply(weight_init)
+
+    def forward(self, zs: torch.Tensor, action: torch.Tensor):
+        za = self.activ(self.za(action))
+        return self.zsa(torch.cat([zs, za], 1))
+
     def model_all(self, zs: torch.Tensor, action: torch.Tensor):
-        pred_done, pred_zs, pred_reward = super().model_all(zs, action)
-        return pred_done, sem(self.ln_pred_zs(pred_zs), self.sem_groups), pred_reward
+        zsa = self.forward(zs, action)
+        dzr = self.model(zsa)
+        pred_zs = dzr[:, 1 : self.zs_dim + 1]
+        pred_zs = sem(self.ln_zsa(pred_zs), self.sem_groups)
+        return dzr[:, 0:1], pred_zs, dzr[:, self.zs_dim + 1 :]
+
+    def cnn_zs(self, state: torch.Tensor):
+        state = state / 255.0 - 0.5
+        zs = self.activ(self.zs_cnn1(state))
+        zs = self.activ(self.zs_cnn2(zs))
+        zs = self.activ(self.zs_cnn3(zs))
+        zs = self.activ(self.zs_cnn4(zs)).reshape(state.shape[0], -1)
+        return ln_activ(self.zs_lin(zs), self.activ)
 
     def mlp_zs(self, state: torch.Tensor):
         zs = self.zs_mlp(state)
         return sem(self.ln_zs(zs), self.sem_groups)
 
 
-class Agent(BaseMRQAgent):
-    name = 'MrQ-SEM'
-    hyperparameters_cls = Hyperparameters
+class Policy(nn.Module):
+    def __init__(
+        self,
+        action_dim: int,
+        discrete: bool,
+        gumbel_tau: float = 10,
+        zs_dim: int = 512,
+        hdim: int = 512,
+        activ: str = "relu",
+    ):
+        super().__init__()
+        self.policy = BaseMLP(zs_dim, action_dim, hdim, activ)
+        self.activ = partial(F.gumbel_softmax, tau=gumbel_tau) if discrete else torch.tanh
+        self.discrete = discrete
 
-    def build_encoder(self, obs_shape: tuple, action_dim: int, pixel_obs: bool, history: int) -> Encoder:
-        return Encoder(
+    def forward(self, zs: torch.Tensor):
+        pre_activ = self.policy(zs)
+        action = self.activ(pre_activ)
+        return action, pre_activ
+
+    def act(self, zs: torch.Tensor):
+        action, _ = self.forward(zs)
+        return action
+
+
+class Value(nn.Module):
+    def __init__(self, zsa_dim: int = 512, hdim: int = 512, activ: str = "elu"):
+        super().__init__()
+
+        class ValueNetwork(nn.Module):
+            def __init__(self, input_dim: int, output_dim: int, hdim: int = 512, activ: str = "elu"):
+                super().__init__()
+                self.q1 = BaseMLP(input_dim, hdim, hdim, activ)
+                self.q2 = nn.Linear(hdim, output_dim)
+
+                self.activ = getattr(F, activ)
+                self.apply(weight_init)
+
+            def forward(self, zsa: torch.Tensor):
+                zsa = ln_activ(self.q1(zsa), self.activ)
+                return self.q2(zsa)
+
+        self.q1 = ValueNetwork(zsa_dim, 1, hdim, activ)
+        self.q2 = ValueNetwork(zsa_dim, 1, hdim, activ)
+
+    def forward(self, zsa: torch.Tensor):
+        return torch.cat([self.q1(zsa), self.q2(zsa)], 1)
+
+
+class Agent:
+    def __init__(
+        self,
+        obs_shape: tuple,
+        action_dim: int,
+        max_action: float,
+        pixel_obs: bool,
+        discrete: bool,
+        device: torch.device,
+        history: int = 1,
+        hp: Dict = {},
+    ):
+        self.name = "MrQ-SEM"
+
+        self.hp = Hyperparameters(**hp)
+        set_instance_vars(self.hp, self)
+        self.device = device
+
+        if discrete:
+            self.exploration_noise *= 0.5
+            self.noise_clip *= 0.5
+            self.target_policy_noise *= 0.5
+
+        self.replay_buffer = buffer.ReplayBuffer(
+            obs_shape,
+            action_dim,
+            max_action,
+            pixel_obs,
+            self.device,
+            history,
+            max(self.enc_horizon, self.Q_horizon),
+            self.buffer_size,
+            self.batch_size,
+            self.prioritized,
+            initial_priority=self.min_priority,
+        )
+
+        self.encoder = Encoder(
             obs_shape[0] * history,
             action_dim,
             pixel_obs,
@@ -84,4 +277,292 @@ class Agent(BaseMRQAgent):
             self.enc_hdim,
             self.enc_activ,
             self.sem_groups,
+        ).to(self.device)
+        self.encoder_optimizer = torch.optim.AdamW(
+            self.encoder.parameters(), lr=self.enc_lr, weight_decay=self.enc_wd
         )
+        self.encoder_target = copy.deepcopy(self.encoder)
+
+        self.policy = Policy(
+            action_dim,
+            discrete,
+            self.gumbel_tau,
+            self.zs_dim,
+            self.policy_hdim,
+            self.policy_activ,
+        ).to(self.device)
+        self.policy_optimizer = torch.optim.AdamW(
+            self.policy.parameters(), lr=self.policy_lr, weight_decay=self.policy_wd
+        )
+        self.policy_target = copy.deepcopy(self.policy)
+
+        self.value = Value(self.zsa_dim, self.value_hdim, self.value_activ).to(self.device)
+        self.value_optimizer = torch.optim.AdamW(
+            self.value.parameters(), lr=self.value_lr, weight_decay=self.value_wd
+        )
+        self.value_target = copy.deepcopy(self.value)
+
+        self.two_hot = TwoHot(self.device, self.lower, self.upper, self.num_bins)
+
+        self.pixel_obs = pixel_obs
+        self.state_shape = self.replay_buffer.state_shape
+        self.discrete = discrete
+        self.action_dim = action_dim
+        self.max_action = max_action
+
+        self.reward_scale, self.target_reward_scale = 1, 0
+        self.training_steps = 0
+
+    def select_action(self, state: np.array, use_exploration: bool = True):
+        if self.replay_buffer.size < self.buffer_size_before_training and use_exploration:
+            return None
+
+        with torch.no_grad():
+            state = torch.tensor(state, dtype=torch.float, device=self.device).reshape(-1, *self.state_shape)
+            zs = self.encoder.zs(state)
+            action = self.policy.act(zs)
+            if use_exploration:
+                action += torch.randn_like(action) * self.exploration_noise
+            if self.discrete:
+                return int(action.argmax())
+            return action.clamp(-1, 1).cpu().data.numpy().flatten() * self.max_action
+
+    def train(self):
+        if self.replay_buffer.size <= self.buffer_size_before_training:
+            return
+
+        self.training_steps += 1
+
+        if (self.training_steps - 1) % self.target_update_freq == 0:
+            self.policy_target.load_state_dict(self.policy.state_dict())
+            self.value_target.load_state_dict(self.value.state_dict())
+            self.encoder_target.load_state_dict(self.encoder.state_dict())
+            self.target_reward_scale = self.reward_scale
+            self.reward_scale = self.replay_buffer.reward_scale()
+
+            for _ in range(self.target_update_freq):
+                state, action, next_state, reward, not_done = self.replay_buffer.sample(
+                    self.enc_horizon, include_intermediate=True
+                )
+                state, next_state = maybe_augment_state(state, next_state, self.pixel_obs, self.pixel_augs)
+                self.train_encoder(state, action, next_state, reward, not_done, self.replay_buffer.env_terminates)
+
+        state, action, next_state, reward, not_done = self.replay_buffer.sample(
+            self.Q_horizon, include_intermediate=False
+        )
+        state, next_state = maybe_augment_state(state, next_state, self.pixel_obs, self.pixel_augs)
+        reward, term_discount = multi_step_reward(reward, not_done, self.discount)
+
+        Q, Q_target = self.train_rl(
+            state, action, next_state, reward, term_discount, self.reward_scale, self.target_reward_scale
+        )
+
+        if self.prioritized:
+            priority = (Q - Q_target.expand(-1, 2)).abs().max(1).values
+            priority = priority.clamp(min=self.min_priority).pow(self.alpha)
+            self.replay_buffer.update_priority(priority)
+
+    def train_encoder(
+        self,
+        state: torch.Tensor,
+        action: torch.Tensor,
+        next_state: torch.Tensor,
+        reward: torch.Tensor,
+        not_done: torch.Tensor,
+        env_terminates: bool,
+    ):
+        with torch.no_grad():
+            encoder_target = self.encoder_target.zs(next_state.reshape(-1, *self.state_shape)).reshape(
+                state.shape[0], -1, self.zs_dim
+            )
+
+        pred_zs = self.encoder.zs(state[:, 0])
+        prev_not_done = 1
+        encoder_loss = 0
+
+        for i in range(self.enc_horizon):
+            pred_d, pred_zs, pred_r = self.encoder.model_all(pred_zs, action[:, i])
+
+            dyn_loss = masked_mse(pred_zs, encoder_target[:, i], prev_not_done)
+            reward_loss = (self.two_hot.cross_entropy_loss(pred_r, reward[:, i]) * prev_not_done).mean()
+            done_loss = (
+                masked_mse(pred_d, 1.0 - not_done[:, i].reshape(-1, 1), prev_not_done) if env_terminates else 0
+            )
+
+            encoder_loss = (
+                encoder_loss
+                + self.dyn_weight * dyn_loss
+                + self.reward_weight * reward_loss
+                + self.done_weight * done_loss
+            )
+            prev_not_done = not_done[:, i].reshape(-1, 1) * prev_not_done
+
+        self.encoder_optimizer.zero_grad(set_to_none=True)
+        encoder_loss.backward()
+        self.encoder_optimizer.step()
+
+    def train_rl(
+        self,
+        state: torch.Tensor,
+        action: torch.Tensor,
+        next_state: torch.Tensor,
+        reward: torch.Tensor,
+        term_discount: torch.Tensor,
+        reward_scale: float,
+        target_reward_scale: float,
+    ):
+        with torch.no_grad():
+            next_zs = self.encoder_target.zs(next_state)
+
+            noise = (torch.randn_like(action) * self.target_policy_noise).clamp(-self.noise_clip, self.noise_clip)
+            next_action = realign(self.policy_target.act(next_zs) + noise, self.discrete)
+
+            next_zsa = self.encoder_target(next_zs, next_action)
+            Q_target = self.value_target(next_zsa).min(1, keepdim=True).values
+            Q_target = (reward + term_discount * Q_target * target_reward_scale) / reward_scale
+
+            zs = self.encoder.zs(state)
+            zsa = self.encoder(zs, action)
+
+        Q = self.value(zsa)
+        value_loss = F.smooth_l1_loss(Q, Q_target.expand(-1, 2))
+
+        self.value_optimizer.zero_grad(set_to_none=True)
+        value_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.value.parameters(), self.value_grad_clip)
+        self.value_optimizer.step()
+
+        policy_action, pre_activ = self.policy(zs)
+        zsa = self.encoder(zs, policy_action)
+        Q_policy = self.value(zsa)
+        policy_loss = -Q_policy.mean() + self.pre_activ_weight * pre_activ.pow(2).mean()
+
+        self.policy_optimizer.zero_grad(set_to_none=True)
+        policy_loss.backward()
+        self.policy_optimizer.step()
+
+        return Q, Q_target
+
+    def save(self, save_folder: str):
+        model_names = [
+            "encoder",
+            "encoder_target",
+            "encoder_optimizer",
+            "policy",
+            "policy_target",
+            "policy_optimizer",
+            "value",
+            "value_target",
+            "value_optimizer",
+        ]
+        for name in model_names:
+            torch.save(self.__dict__[name].state_dict(), f"{save_folder}/{name}.pt")
+
+        vars_to_save = ["hp", "reward_scale", "target_reward_scale", "training_steps"]
+        np.save(f"{save_folder}/agent_var.npy", {name: self.__dict__[name] for name in vars_to_save})
+
+        self.replay_buffer.save(save_folder)
+
+    def load(self, save_folder: str):
+        model_names = [
+            "encoder",
+            "encoder_target",
+            "encoder_optimizer",
+            "policy",
+            "policy_target",
+            "policy_optimizer",
+            "value",
+            "value_target",
+            "value_optimizer",
+        ]
+        for name in model_names:
+            self.__dict__[name].load_state_dict(torch.load(f"{save_folder}/{name}.pt", weights_only=True))
+
+        var_dict = np.load(f"{save_folder}/agent_var.npy", allow_pickle=True).item()
+        for key, value in var_dict.items():
+            self.__dict__[key] = value
+
+        self.replay_buffer.load(save_folder)
+
+
+class TwoHot:
+    def __init__(self, device: torch.device, lower: float = -10, upper: float = 10, num_bins: int = 101):
+        self.bins = torch.linspace(lower, upper, num_bins, device=device)
+        self.bins = self.bins.sign() * (self.bins.abs().exp() - 1)
+        self.num_bins = num_bins
+
+    def transform(self, x: torch.Tensor):
+        diff = x - self.bins.reshape(1, -1)
+        diff = diff - 1e8 * (torch.sign(diff) - 1)
+        ind = torch.argmin(diff, 1, keepdim=True)
+
+        lower = self.bins[ind]
+        upper = self.bins[(ind + 1).clamp(0, self.num_bins - 1)]
+        weight = (x - lower) / (upper - lower)
+
+        two_hot = torch.zeros(x.shape[0], self.num_bins, device=x.device)
+        two_hot.scatter_(1, ind, 1 - weight)
+        two_hot.scatter_(1, (ind + 1).clamp(0, self.num_bins), weight)
+        return two_hot
+
+    def inverse(self, x: torch.Tensor):
+        return (F.softmax(x, dim=-1) * self.bins).sum(-1, keepdim=True)
+
+    def cross_entropy_loss(self, pred: torch.Tensor, target: torch.Tensor):
+        pred = F.log_softmax(pred, dim=-1)
+        target = self.transform(target)
+        return -(target * pred).sum(-1, keepdim=True)
+
+
+def realign(x, discrete: bool):
+    return F.one_hot(x.argmax(1), x.shape[1]).float() if discrete else x.clamp(-1, 1)
+
+
+def masked_mse(x: torch.Tensor, y: torch.Tensor, mask: torch.Tensor):
+    return (F.mse_loss(x, y, reduction="none") * mask).mean()
+
+
+def multi_step_reward(reward: torch.Tensor, not_done: torch.Tensor, discount: float):
+    ms_reward = 0
+    scale = 1
+    for i in range(reward.shape[1]):
+        ms_reward += scale * reward[:, i]
+        scale *= discount * not_done[:, i]
+    return ms_reward, scale
+
+
+def maybe_augment_state(state: torch.Tensor, next_state: torch.Tensor, pixel_obs: bool, use_augs: bool):
+    if pixel_obs and use_augs:
+        if len(state.shape) != 5:
+            state = state.unsqueeze(1)
+        batch_size, horizon, history, height, width = state.shape
+
+        both_state = torch.concatenate(
+            [state.reshape(-1, history, height, width), next_state.reshape(-1, history, height, width)], 0
+        )
+        both_state = shift_aug(both_state)
+
+        state, next_state = torch.chunk(both_state, 2, 0)
+        state = state.reshape(batch_size, horizon, history, height, width)
+        next_state = next_state.reshape(batch_size, horizon, history, height, width)
+
+        if horizon == 1:
+            state = state.squeeze(1)
+            next_state = next_state.squeeze(1)
+    return state, next_state
+
+
+def shift_aug(image: torch.Tensor, pad: int = 4):
+    batch_size, _, height, width = image.size()
+    image = F.pad(image, (pad, pad, pad, pad), "replicate")
+    eps = 1.0 / (height + 2 * pad)
+
+    arange = torch.linspace(-1.0 + eps, 1.0 - eps, height + 2 * pad, device=image.device, dtype=torch.float)[:height]
+    arange = arange.unsqueeze(0).repeat(height, 1).unsqueeze(2)
+
+    base_grid = torch.cat([arange, arange.transpose(1, 0)], dim=2)
+    base_grid = base_grid.unsqueeze(0).repeat(batch_size, 1, 1, 1)
+
+    shift = torch.randint(0, 2 * pad + 1, size=(batch_size, 1, 1, 2), device=image.device, dtype=torch.float)
+    shift *= 2.0 / (height + 2 * pad)
+    return F.grid_sample(image, base_grid + shift, padding_mode="zeros", align_corners=False)
